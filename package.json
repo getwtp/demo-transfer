@@ -1,0 +1,12 @@
+{
+  "name": "demo-transfer",
+  "private": true,
+  "description": "A WTP transfer interrupted on one device and finished on another.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/sha256.test.mjs test/handoff.test.mjs",
+    "gate": "node test/handoff.mjs",
+    "wire": "node test/wire.mjs"
+  },
+  "license": "AGPL-3.0-only"
+}

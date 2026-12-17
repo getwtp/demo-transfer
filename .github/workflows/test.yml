@@ -1,0 +1,33 @@
+name: test
+
+# The gate that runs on every push is the seam, not the transfer: `npm test`
+# needs no relay, no browser and no file, and it fails on the defect this demo
+# exists to rule out. The two-device run (`node test/handoff.mjs`) needs a relay
+# and two browsers, so it stays a hand-run gate; the README says how.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: the seam and the digest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: no dependencies to install
+        run: node --version
+      - name: npm test
+        run: npm test
+      - name: every module the browser loads parses
+        run: |
+          for f in page/*.js page/host/*.js harness/*.mjs test/*.mjs; do
+            node --check "$f" || exit 1
+          done

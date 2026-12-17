@@ -13,23 +13,19 @@
 
 import { RelaySession } from "./host/wtp.js";
 import { Sha256 } from "./sha256.js";
+import {
+  b64,
+  text,
+  findHeaders,
+  composeBlock,
+  encodeBlock,
+  decodeBlock,
+  verifyResumed,
+  checkOverrun,
+  checkComplete,
+} from "./handoff.js";
 
 const $ = (id) => document.getElementById(id);
-
-const b64 = {
-  encode(bytes) {
-    let text = "";
-    for (const byte of bytes) text += String.fromCharCode(byte);
-    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  },
-  decode(text) {
-    const padded = text.replace(/-/g, "+").replace(/_/g, "/");
-    const raw = atob(padded + "=".repeat((4 - (padded.length % 4)) % 4));
-    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
-  },
-};
-
-const text = (bytes) => new TextDecoder().decode(bytes);
 const phase = (name) => {
   document.body.dataset.phase = name;
 };
@@ -66,13 +62,6 @@ function paintA() {
   show("a-bytes", a.body.toLocaleString("en-US"));
   show("a-total", a.total === null ? "reading headers" : a.total.toLocaleString("en-US"));
   show("a-core", a.session && a.stream ? JSON.stringify(a.session.streamOffsets(a.stream)) : "—");
-}
-
-function findHeaders(bytes) {
-  for (let i = 0; i + 3 < bytes.length; i++) {
-    if (bytes[i] === 13 && bytes[i + 1] === 10 && bytes[i + 2] === 13 && bytes[i + 3] === 10) return i + 4;
-  }
-  return -1;
 }
 
 async function startA() {
@@ -180,22 +169,18 @@ async function handOffA() {
   // consumed position instead asks the relay to replay them, which is what its
   // replay buffer exists for (§7.4).
   const offsets = a.session.streamOffsets(a.stream);
-  const consumed = a.headers + a.body;
-  const block = {
-    v: 1,
+  const block = composeBlock({
     relay: $("relay").value.trim(),
     token: b64.encode(a.session.sessionToken()),
     stream: a.stream,
-    recv: consumed,
-    coreRecv: offsets.recv,
-    sent: offsets.sent,
+    offsets,
     headers: a.headers,
-    offset: a.body,
+    body: a.body,
     total: a.total,
     sha: a.hasher.export(),
-  };
-  $("handoff-code").value = b64.encode(new TextEncoder().encode(JSON.stringify(block)));
-  show("a-core", `received ${offsets.recv}, consumed ${consumed} — handing off ${consumed}`);
+  });
+  $("handoff-code").value = encodeBlock(block);
+  show("a-core", `received ${offsets.recv}, consumed ${block.recv} — handing off ${block.recv}`);
   a.session.transport.close();
   show("a-offset", `handed off at byte ${block.offset.toLocaleString("en-US")} — carrier closed`);
   phase("handed-off");
@@ -228,12 +213,12 @@ async function finishB() {
 
   // The block comes from the paste box; a page used on one machine can also read
   // the box A printed into, so a single-browser demonstration needs no copy.
-  const pasted = ($("handoff-paste").value || $("handoff-code").value).trim();
+  const pasted = $("handoff-paste").value || $("handoff-code").value;
   let block;
   try {
-    block = JSON.parse(text(b64.decode(pasted)));
+    block = decodeBlock(pasted);
   } catch (err) {
-    b.error = `that is not a handoff block (${err.name}: ${err.message}; ${pasted.length} characters)`;
+    b.error = err.message;
     show("b-error", b.error);
     phase("failed");
     return;
@@ -251,10 +236,12 @@ async function finishB() {
   b.session.onphase = (name) => show("b-session", name);
   b.session.onresumed = (carrier, resumed) => {
     b.resumed = resumed.streams?.find((s) => s.stream === block.stream) ?? null;
-    const shown = b.resumed
-      ? `relay RESUMED stream ${block.stream}: recv ${b.resumed.recv}, sent ${b.resumed.sent}`
-      : `relay RESUMED without stream ${block.stream}`;
-    show("b-resumed", shown);
+    show(
+      "b-resumed",
+      b.resumed
+        ? `relay RESUMED stream ${block.stream}: recv ${b.resumed.recv}, sent ${b.resumed.sent}`
+        : `relay RESUMED without stream ${block.stream}`,
+    );
   };
 
   try {
@@ -269,22 +256,10 @@ async function finishB() {
     // carrier may not be used for anything (§7.1).
     for (let i = 0; i < 400 && b.session.awaitingResumed(0); i++) await new Promise((r) => setTimeout(r, 10));
     if (b.session.awaitingResumed(0)) throw new Error("no RESUMED within 4 s");
-    if (!b.resumed) {
-      // The relay answered `RESUMED` without the id, which means it ended the
-      // stream: it was evicted from the retained table, or the offset asked for
-      // was one it could not replay. The code the core recorded for that stream is
-      // the closest thing to a reason the wire gives us, so it goes in the message.
-      const why = b.session.closedStreams?.get(block.stream);
-      const code = { 1: "PROTOCOL_VIOLATION", 6: "INVALID_STREAM", 7: "INTERNAL" }[why];
-      throw new Error(
-        `the relay did not resume stream ${block.stream}` +
-          (code ? ` — it ended the stream with ${code}` : "") +
-          `, for a claim of ${block.recv} bytes received`,
-      );
-    }
-    if (b.resumed.sent < block.recv) {
-      throw new Error(`the relay says it sent ${b.resumed.sent}, less than the ${block.recv} bytes handed over`);
-    }
+    // A `RESUMED` without this stream's id means the relay ended it: evicted from
+    // the retained table, or asked to replay an offset it could not. The code the
+    // core recorded is the closest thing to a reason the wire gives us.
+    verifyResumed(block, b.resumed, b.session.closedStreams?.get(block.stream));
     show("b-agreed", `handed off at ${block.offset.toLocaleString("en-US")}, resumed at ${block.offset.toLocaleString("en-US")}`);
     phase("resumed");
 
@@ -294,17 +269,9 @@ async function finishB() {
       b.hasher.update(bytes);
       b.body += bytes.length;
       paintB();
-      if (b.block.offset + b.body > b.block.total) {
-        throw new Error(`${b.block.offset + b.body} bytes for a ${b.block.total}-byte file: bytes were repeated`);
-      }
+      checkOverrun(block, b.body);
     }
-    const at = b.block.offset + b.body;
-    if (at !== block.total) {
-      throw new Error(
-        `the relay's stream ended before the file did: expected ${block.total} bytes, received ${at}, ` +
-          `short by ${block.total - at} from the handoff at ${block.offset}`,
-      );
-    }
+    const at = checkComplete(block, b.body);
     show("b-sha", b.hasher.hex());
     show("b-count", `${at.toLocaleString("en-US")} bytes`);
     phase("done");

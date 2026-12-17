@@ -75,7 +75,14 @@ on another machine you need a forwarder**: this Chromium build ignores
 `node harness/front.mjs --listen=9334 --relay=127.0.0.1:9333` next to a Chromium
 started with `--remote-debugging-port=9333`, and give `--b` the forwarder. The
 CDP client also rewrites the loopback `webSocketDebuggerUrl` the browser
-advertises to the endpoint it was given, for the same reason.
+advertises to the endpoint it was given, for the same reason — a client that
+pinned `127.0.0.1` would connect to a browser on the wrong machine, or to none.
+
+**The printed offset is a floor, not the flag.** The page pauses on the first
+chunk boundary at or past `--pause-at`, so a run can print a larger number
+(`--pause-at=100663296` printed `100,679,491` in one run and `100,663,296` in
+another on the same bench). What the gate asserts is that A and B print the
+*same* offset and that the file arrives whole — not equality with the flag.
 
 `test/wire.mjs` is the same handoff with no browser at all: it drives the page's
 own host module from Node, which is what turned an ambiguous browser symptom into
@@ -88,6 +95,37 @@ node test/wire.mjs --relay=ws://192.168.0.53:8086 --wasm=http://192.168.0.53:808
 
 `node --test test/sha256.test.mjs` checks the digest against Node's own across
 every length around a block boundary and across an exported state.
+
+## The cheap gate, on every push
+
+The two-device run above is the claim, but it needs a relay, two browsers and
+256 MiB, so it cannot be the first thing CI does. `.github/workflows/test.yml`
+runs the half that can be seconds instead — `npm test`, fourteen tests, no
+dependencies to install:
+
+```sh
+npm test    # node --test test/sha256.test.mjs test/handoff.test.mjs
+```
+
+- `test/sha256.test.mjs` — the digest against Node's own across every length
+  around a block boundary, and an exported state finishing another page's digest.
+- `test/handoff.test.mjs` — the seam's one rule: the claim is the offset device A
+  *consumed* (`headers + body`), never the offset the core *received*. It also
+  covers the named refusals on both sides — a block that carries the core's
+  received offset, a `RESUMED` without the stream (naming `PROTOCOL_VIOLATION`,
+  `INVALID_STREAM`, `INTERNAL`), a `RESUMED` that falls behind the claim, a stream
+  that ends short (naming the shortfall), bytes past the file's length, and a
+  header terminator split across two reads.
+
+Both sides of the run and the test call the same functions: the seam lives in
+[page/handoff.js](page/handoff.js), which the page imports and Node imports
+unchanged. With `claim = offsets.recv` — the defect that made a transfer end a
+window short — four of the fourteen tests fail, which is what makes this gate
+worth having.
+
+The default workflow also checks that every module the browser loads parses.
+The full two-device gate stays a hand-run command, because a hosted runner has no
+second physical device and no posthouse.
 
 ## The controls, and what each one kills
 
